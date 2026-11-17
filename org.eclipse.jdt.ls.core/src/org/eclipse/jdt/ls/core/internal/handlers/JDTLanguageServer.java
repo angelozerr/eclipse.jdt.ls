@@ -222,8 +222,10 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 					classpathUpdateHandler.removeElementChangeListener();
 					classpathUpdateHandler = null;
 				}
-				// Close on-demand imported projects so the next session
-				// starts clean (avoids stale projects in the workspace).
+				// Keep projects opened this session OPEN (M2E will reconcile only
+				// those N projects at the next JVM restart instead of hundreds).
+				// Close everything else that was OPEN but unused this session to
+				// prevent unbounded accumulation toward "full mode".
 				onDemandImportManager.closeProjectsOnShutdown(monitor);
 				ResourcesPlugin.getWorkspace().save(true, monitor);
 			} catch (CoreException e) {
@@ -339,8 +341,14 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 					pm.projectsImported(monitor);
 
 					IndexUtils.copyIndexesToSharedLocation();
-					JobHelpers.waitForBuildJobs(60 * 60 * 1000); // 1 hour
-					logInfo(">> build jobs finished");
+					// In on-demand mode all projects start closed, so there are no build
+					// jobs to wait for: M2E's startup workspace scan runs in the background
+					// but we must not block on it — it scans every registered project
+					// (potentially hundreds for Quarkus) even though none are open.
+					if (!onDemandImportManager.isActive()) {
+						JobHelpers.waitForBuildJobs(60 * 60 * 1000); // 1 hour
+						logInfo(">> build jobs finished");
+					}
 					// https://github.com/redhat-developer/vscode-java/issues/3637 - delay registerWatchers
 					pm.registerWatchers();
 					debugTrace(">> watchers registered");
@@ -349,13 +357,22 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 					debugTrace(">> indexes checked");
 					pm.projectsBuildFinished(monitor);
 
-					JobHelpers.waitForUpdateJobs(60 * 60 * 1000);
-					JobHelpers.waitForBuildJobs(60 * 60 * 1000); // 1 hour
+					if (!onDemandImportManager.isActive()) {
+						JobHelpers.waitForUpdateJobs(60 * 60 * 1000);
+						JobHelpers.waitForBuildJobs(60 * 60 * 1000); // 1 hour
+					}
 
 					telemetryManager.onBuildFinished(System.currentTimeMillis());
 					workspaceDiagnosticsHandler = new WorkspaceDiagnosticsHandler(JDTLanguageServer.this.client, pm, preferenceManager.getClientPreferences(), documentLifeCycleHandler);
 					workspaceDiagnosticsHandler.addResourceChangeListener();
-					workspaceDiagnosticsHandler.publishDiagnostics(monitor);
+					// In on-demand mode, projects start closed and are imported lazily when
+					// files are opened. The per-file DiagnosticsHandler already publishes
+					// diagnostics after each import, so the bulk workspace publish here would
+					// only open compilation units for partially-configured projects (causing
+					// costly Lombok AST rebuilds for every file with a marker).
+					if (!onDemandImportManager.isActive()) {
+						workspaceDiagnosticsHandler.publishDiagnostics(monitor);
+					}
 					classpathUpdateHandler = new ClasspathUpdateHandler(JDTLanguageServer.this.client, documentLifeCycleHandler);
 					classpathUpdateHandler.addElementChangeListener();
 					SourceAttachUpdateHandler attachListener = new SourceAttachUpdateHandler(client);
@@ -658,15 +675,17 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 			Object result = commandHandler.executeCommand(params, new NullProgressMonitor());
 			return CompletableFuture.completedFuture(result);
 		} else {
-			// see https://github.com/redhat-developer/vscode-java/issues/3926
-			// Skip waitForIndex for commands that don't need the search index,
-			// so they can return results during long-running project imports.
-			if (!INDEX_INDEPENDENT_COMMANDS.contains(params.getCommand())) {
-				if (JavaModelManager.getIndexManager() != null) {
-					JavaModelManager.getIndexManager().waitForIndex(true, null);
-				}
-			}
 			return computeAsyncWithClientProgress((monitor) -> {
+				// see https://github.com/redhat-developer/vscode-java/issues/3926
+				// Skip waitForIndex for commands that don't need the search index,
+				// so they can return results during long-running project imports.
+				// waitForIndex must run inside computeAsyncWithClientProgress, not before it,
+				// to avoid blocking the lsp4j reader thread during long-running indexing.
+				if (!INDEX_INDEPENDENT_COMMANDS.contains(params.getCommand())) {
+					if (JavaModelManager.getIndexManager() != null) {
+						JavaModelManager.getIndexManager().waitForIndex(true, null);
+					}
+				}
 				return commandHandler.executeCommand(params, monitor);
 			});
 		}
@@ -678,17 +697,13 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 	@Override
 	public CompletableFuture<Either<List<CompletionItem>, CompletionList>> completion(CompletionParams position) {
 		debugTrace(">> document/completion");
-		try {
-			CompletionHandler handler = new CompletionHandler(preferenceManager);
-			IProgressMonitor monitor = new NullProgressMonitor();
+		return computeAsync((monitor) -> {
 			if (Boolean.getBoolean(JAVA_LSP_JOIN_ON_COMPLETION)) {
 				waitForLifecycleJobs(monitor);
 			}
-			Either<List<CompletionItem>, CompletionList> result = handler.completion(position, monitor);
-			return CompletableFuture.completedFuture(result);
-		} catch (Exception ex) {
-			return CompletableFuture.failedFuture(ex);
-		}
+			CompletionHandler handler = new CompletionHandler(preferenceManager);
+			return handler.completion(position, monitor);
+		});
 	}
 
 	/* (non-Javadoc)
@@ -697,17 +712,13 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 	@Override
 	public CompletableFuture<CompletionItem> resolveCompletionItem(CompletionItem unresolved) {
 		debugTrace(">> document/resolveCompletionItem");
-		try {
-			CompletionResolveHandler handler = new CompletionResolveHandler(preferenceManager);
-			IProgressMonitor monitor = new NullProgressMonitor();
-			if ((Boolean.getBoolean(JAVA_LSP_JOIN_ON_COMPLETION))) {
+		return computeAsync((monitor) -> {
+			if (Boolean.getBoolean(JAVA_LSP_JOIN_ON_COMPLETION)) {
 				waitForLifecycleJobs(monitor);
 			}
-			CompletionItem result = handler.resolve(unresolved, monitor);
-			return CompletableFuture.completedFuture(result);
-		} catch (Exception ex) {
-			return CompletableFuture.failedFuture(ex);
-		}
+			CompletionResolveHandler handler = new CompletionResolveHandler(preferenceManager);
+			return handler.resolve(unresolved, monitor);
+		});
 	}
 
 	/* (non-Javadoc)
@@ -823,10 +834,17 @@ public class JDTLanguageServer extends BaseJDTLanguageServer implements Language
 		CodeActionHandler handler = new CodeActionHandler(this.preferenceManager);
 		return computeAsync((monitor) -> {
 			waitForLifecycleJobs(monitor);
+			// Fetch before the lock — workspace/configuration roundtrip must not hold
+			// codeActionLock and block other codeAction requests. join() here runs on a
+			// ForkJoin managed thread (compensated block), not on pool-1-thread-1.
 			// see https://github.com/eclipse-jdtls/eclipse.jdt.ls/issues/2799
-			// Optimize the performance of the code actions
+			Map<String, Object> formattingOptions = ConfigurationHandler.getFormattingOptionsAsync(
+					params.getTextDocument().getUri()).join();
+			if (monitor.isCanceled()) {
+				return Collections.emptyList();
+			}
 			synchronized (codeActionLock) {
-				return handler.getCodeActionCommands(params, monitor);
+				return handler.getCodeActionCommands(params, formattingOptions, monitor);
 			}
 		});
 	}

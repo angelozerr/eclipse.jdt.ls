@@ -50,6 +50,7 @@ import org.eclipse.jdt.ls.core.internal.JavaLanguageServerPlugin;
 import org.eclipse.jdt.ls.core.internal.ResourceUtils;
 import org.eclipse.jdt.ls.core.internal.managers.GradleProjectImporter;
 import org.eclipse.jdt.ls.core.internal.managers.ProjectsManager;
+import org.eclipse.jdt.ls.core.internal.managers.ondemand.OnDemandImportManager;
 import org.eclipse.jdt.ls.core.internal.preferences.ClientPreferences;
 import org.eclipse.jdt.ls.core.internal.preferences.PreferenceManager;
 import org.eclipse.jface.text.BadLocationException;
@@ -111,7 +112,6 @@ public final class WorkspaceDiagnosticsHandler implements IResourceChangeListene
 		} catch (CoreException e) {
 			JavaLanguageServerPlugin.logException("failed to send diagnostics", e);
 		}
-
 	}
 
 	/*
@@ -158,6 +158,22 @@ public final class WorkspaceDiagnosticsHandler implements IResourceChangeListene
 				return false;
 			}
 			IProject project = (IProject) resource;
+			OnDemandImportManager onDemand = OnDemandImportManager.getInstance();
+			if (onDemand != null && onDemand.isActive()) {
+				// During an active on-demand import, M2E calls broadcastPostChange() while
+				// holding the workspace write lock. Publishing diagnostics here would block
+				// on the StreamMessageConsumer lock (held by a progress-notification writer),
+				// creating a chain: workspace write lock → StreamMessageConsumer → all LSP
+				// requests blocked. Skip until the import completes.
+				if (onDemand.isImportingNow()) {
+					return false;
+				}
+				// Skip projects the user has not opened this session to avoid visiting
+				// hundreds of file deltas from AutoBuildJob for unused projects.
+				if (!onDemand.wasImportedThisSession(project.getName())) {
+					return false;
+				}
+			}
 			// report problems for other projects
 			IMarker[] markers = project.findMarkers(null, true, IResource.DEPTH_ZERO);
 			publishMarkers(project, markers);
@@ -197,6 +213,15 @@ public final class WorkspaceDiagnosticsHandler implements IResourceChangeListene
 			document = JsonRpcHelpers.toDocument(file);
 		}
 		if (document != null) {
+			// In on-demand mode, skip file-level diagnostic publishing inside
+			// broadcastPostChange(). This call runs while holding the workspace write lock;
+			// if the LSP stdout pipe is momentarily full, the write blocks indefinitely,
+			// preventing AutoBuildJob folder creation and all LSP requests (hover, definition,
+			// completion). Open files are validated on-demand via handler.triggerValidation().
+			OnDemandImportManager onDemand = OnDemandImportManager.getInstance();
+			if (onDemand != null && onDemand.isActive()) {
+				return false;
+			}
 			String uri = JDTUtils.getFileURI(resource);
 			if (!BaseDiagnosticsHandler.matchesDiagnosticFilter(uri, JavaLanguageServerPlugin.getPreferencesManager().getPreferences().getDiagnosticFilter())) {
 				this.connection.publishDiagnostics(new PublishDiagnosticsParams(ResourceUtils.toClientUri(uri), toDiagnosticsArray(document, markers, isDiagnosticTagSupported)));

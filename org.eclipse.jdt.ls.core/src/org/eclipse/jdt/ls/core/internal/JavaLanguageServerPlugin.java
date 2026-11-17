@@ -395,7 +395,7 @@ public class JavaLanguageServerPlugin extends Plugin {
 				AsynchronousSocketChannel socketChannel = serverSocket.accept().get();
 				InputStream in = Channels.newInputStream(socketChannel);
 				OutputStream out = Channels.newOutputStream(socketChannel);
-				Function<MessageConsumer, MessageConsumer> messageConsumer = it -> it;
+				Function<MessageConsumer, MessageConsumer> messageConsumer = it -> new QueuedMessageConsumer(it);
 				launcher = Launcher.createIoLauncher(protocol, JavaLanguageClient.class, in, out, executorService, messageConsumer);
 			} catch (InterruptedException | ExecutionException e) {
 				throw new RuntimeException("Error when opening a socket channel at " + host + ":" + port + ".", e);
@@ -406,9 +406,10 @@ public class JavaLanguageServerPlugin extends Plugin {
 			OutputStream out = connectionFactory.getOutputStream();
 			Function<MessageConsumer, MessageConsumer> wrapper;
 			if ("false".equals(System.getProperty("watchParentProcess"))) {
-				wrapper = it -> it;
+				wrapper = it -> new QueuedMessageConsumer(it);
 			} else {
-				wrapper = new ParentProcessWatcher(this.languageServer);
+				ParentProcessWatcher watcher = new ParentProcessWatcher(this.languageServer);
+				wrapper = it -> watcher.apply(new QueuedMessageConsumer(it));
 			}
 			launcher = Launcher.createLauncher(protocol, JavaLanguageClient.class, in, out, executorService, wrapper);
 		}

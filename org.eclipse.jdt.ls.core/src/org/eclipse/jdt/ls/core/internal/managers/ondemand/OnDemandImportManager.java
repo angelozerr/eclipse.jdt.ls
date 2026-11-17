@@ -83,7 +83,33 @@ public class OnDemandImportManager {
 
 	private Collection<IPath> rootPaths;
 
+	/**
+	 * Projects imported on-demand during this session.
+	 * At shutdown, only these projects are kept open; everything else is closed.
+	 */
+	private final java.util.Set<String> importedThisSession = java.util.Collections.synchronizedSet(new java.util.HashSet<>());
+
 	private volatile boolean active;
+
+	private static volatile OnDemandImportManager INSTANCE;
+
+	/** Counts on-demand imports currently in progress (supports concurrent imports). */
+	private final java.util.concurrent.atomic.AtomicInteger importingCount = new java.util.concurrent.atomic.AtomicInteger(0);
+
+	/** Returns the active instance, or {@code null} if on-demand mode is not active. */
+	public static OnDemandImportManager getInstance() {
+		return INSTANCE;
+	}
+
+	/** Returns {@code true} if the named project was imported on-demand this session. */
+	public boolean wasImportedThisSession(String projectName) {
+		return importedThisSession.contains(projectName);
+	}
+
+	/** Returns {@code true} if an on-demand import is currently in progress. */
+	public boolean isImportingNow() {
+		return importingCount.get() > 0;
+	}
 
 	/**
 	 * Initializes on-demand mode with the available importers.
@@ -113,6 +139,7 @@ public class OnDemandImportManager {
 			}
 		}
 		active = true;
+		INSTANCE = this;
 		// ex: "On-demand mode initialized: 2 importer(s) registered for 1 root path(s)"
 		JavaLanguageServerPlugin.logInfo("On-demand mode initialized: "
 				+ importers.size() + " importer(s) registered for "
@@ -195,31 +222,39 @@ public class OnDemandImportManager {
 		if (!active) {
 			return false;
 		}
-		// ex: uri = "file:///home/user/quarkus/core/src/main/java/Foo.java"
-		// Try each importer in order until one handles the file
-		for (IProjectImporter importer : importers) {
-			try {
-				// ex: MavenProjectImporter finds pom.xml → imports the module → returns [project]
-				// ex: GradleProjectImporter finds no build.gradle → returns []
-				List<IProject> imported = importer.importOnDemand(uri, monitor);
-				if (!imported.isEmpty()) {
-					// ex: notify client that [quarkus-core] was imported → Java Projects view updates
-					notifyProjectsImported(imported);
-					return true;
+		importingCount.incrementAndGet();
+		try {
+			// ex: uri = "file:///home/user/quarkus/core/src/main/java/Foo.java"
+			// Try each importer in order until one handles the file
+			for (IProjectImporter importer : importers) {
+				try {
+					// ex: MavenProjectImporter finds pom.xml → imports the module → returns [project]
+					// ex: GradleProjectImporter finds no build.gradle → returns []
+					List<IProject> imported = importer.importOnDemand(uri, monitor);
+					if (!imported.isEmpty()) {
+						// ex: notify client that [quarkus-core] was imported → Java Projects view updates
+						notifyProjectsImported(imported);
+						return true;
+					}
+				} catch (CoreException e) {
+					JavaLanguageServerPlugin.logException("On-demand import failed for " + uri, e);
 				}
-			} catch (CoreException e) {
-				JavaLanguageServerPlugin.logException("On-demand import failed for " + uri, e);
 			}
+			// A concurrent import may have already handled this file's module.
+			IFile file = JDTUtils.findFile(uri);
+			if (file != null && file.getProject().isOpen()) {
+				return true;
+			}
+			return false;
+		} finally {
+			importingCount.decrementAndGet();
 		}
-		// A concurrent import may have already handled this file's module.
-		IFile file = JDTUtils.findFile(uri);
-		if (file != null && file.getProject().isOpen()) {
-			return true;
-		}
-		return false;
 	}
 
 	private void notifyProjectsImported(List<IProject> projects) {
+		for (IProject p : projects) {
+			importedThisSession.add(p.getName());
+		}
 		JavaLanguageClient client = JavaLanguageServerPlugin.getProjectsManager().getConnection();
 		if (client == null) {
 			return;
@@ -253,9 +288,15 @@ public class OnDemandImportManager {
 	}
 
 	/**
-	 * Closes all on-demand imported projects before workspace save on shutdown.
+	 * Closes on-demand imported projects at shutdown, keeping only the ones
+	 * that were actually used in this session.
 	 *
-	 * <p>This prevents the next session from loading stale projects at startup.</p>
+	 * <p>Projects opened on-demand this session are left OPEN so M2E does not
+	 * see an OPEN→CLOSED transition at the next JVM restart. M2E's startup
+	 * reconciliation scan will process only these N recently-used projects
+	 * (typically 1–5) instead of potentially hundreds of registered projects.
+	 * All other projects that were OPEN but unused this session are closed,
+	 * preventing unbounded accumulation toward "full mode".</p>
 	 *
 	 * @param monitor progress monitor
 	 */
@@ -263,7 +304,34 @@ public class OnDemandImportManager {
 		if (!active || rootPaths == null) {
 			return;
 		}
-		closeProjects(rootPaths, monitor, "On-demand shutdown cleanup");
+		for (IPath root : rootPaths) {
+			Path workspacePath = root.toFile().toPath().normalize();
+			IProject[] allProjects = ResourcesPlugin.getWorkspace().getRoot().getProjects();
+			int closed = 0;
+			for (IProject project : allProjects) {
+				if (!project.isOpen() || project.getLocation() == null) {
+					continue;
+				}
+				Path projectPath = project.getLocation().toFile().toPath().normalize();
+				if (!projectPath.startsWith(workspacePath)) {
+					continue;
+				}
+				if (importedThisSession.contains(project.getName())) {
+					// Keep open: M2E will reconcile only this project at next startup
+					continue;
+				}
+				try {
+					project.close(monitor);
+					closed++;
+				} catch (CoreException e) {
+					JavaLanguageServerPlugin.logException("Failed to close project " + project.getName(), e);
+				}
+			}
+			if (closed > 0) {
+				JavaLanguageServerPlugin.logInfo("On-demand shutdown: closed " + closed
+						+ " unused project(s), kept " + importedThisSession.size() + " open");
+			}
+		}
 	}
 
 	private void closeProjects(Collection<IPath> rootPaths, IProgressMonitor monitor, String context) {

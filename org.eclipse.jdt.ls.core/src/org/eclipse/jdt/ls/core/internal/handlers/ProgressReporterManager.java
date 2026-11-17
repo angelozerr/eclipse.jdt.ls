@@ -18,6 +18,7 @@ import java.util.UUID;
 
 import org.apache.commons.lang3.StringUtils;
 import org.eclipse.core.internal.jobs.JobMessages;
+import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.IProgressMonitor;
 import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.core.runtime.jobs.ProgressProvider;
@@ -230,6 +231,12 @@ public class ProgressReporterManager extends ProgressProvider {
 		private void sendProgress() {
 			//Ignore system jobs or "The user operation is waiting for background work to complete." tasks
 			if (job != null && job.isSystem() || JobMessages.jobs_blocked0.equals(taskName)) {
+				return;
+			}
+			// Workspace refresh jobs (triggered by IResource.BACKGROUND_REFRESH) send one
+			// progress notification per file scanned. For large projects with many files in
+			// target/, this saturates the LSP stream and blocks hover/definition responses.
+			if (job != null && (job.belongsTo(ResourcesPlugin.FAMILY_AUTO_REFRESH) || job.belongsTo(ResourcesPlugin.FAMILY_MANUAL_REFRESH))) {
 				return;
 			}
 			// throttle the sending of progress

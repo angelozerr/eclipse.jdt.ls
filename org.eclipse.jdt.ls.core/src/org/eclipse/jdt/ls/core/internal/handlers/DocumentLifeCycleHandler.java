@@ -19,6 +19,7 @@ import org.eclipse.core.resources.IFile;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.NullProgressMonitor;
+import org.eclipse.core.runtime.jobs.Job;
 import org.eclipse.jdt.core.ICompilationUnit;
 import org.eclipse.jdt.ls.core.internal.JDTUtils;
 import org.eclipse.jdt.ls.core.internal.JavaClientConnection;
@@ -28,6 +29,7 @@ import org.eclipse.jdt.ls.core.internal.managers.InvisibleProjectImporter;
 import org.eclipse.jdt.ls.core.internal.managers.ondemand.OnDemandImportManager;
 import org.eclipse.jdt.ls.core.internal.managers.ProjectsManager;
 import org.eclipse.jdt.ls.core.internal.preferences.PreferenceManager;
+import org.eclipse.lsp4j.DidOpenTextDocumentParams;
 
 public class DocumentLifeCycleHandler extends BaseDocumentLifeCycleHandler {
 
@@ -61,6 +63,11 @@ public class DocumentLifeCycleHandler extends BaseDocumentLifeCycleHandler {
 		// In on-demand mode, when a Java file is opened and its project is not
 		// yet imported, force the import of the project so the file can be resolved.
 		if ((resource == null || !resource.getProject().isOpen()) && onDemandImportManager.tryOnDemandImport(uri, new NullProgressMonitor())) {
+			// Set up the working copy immediately after project.open() so that
+			// definition, hover and other features work as soon as validation runs.
+			// Completion handles the "index not ready" case itself by checking
+			// IndexManager.awaitingJobsCount() and returning an empty list quickly
+			// rather than blocking on waitForIndex().
 			resource = JDTUtils.findFile(uri);
 		}
 		if (resource != null) { // Open the files already managed by the jdt workspace.
@@ -89,5 +96,22 @@ public class DocumentLifeCycleHandler extends BaseDocumentLifeCycleHandler {
 		}
 
 		return unit;
+	}
+
+	@Override
+	protected boolean asyncDidOpen(DidOpenTextDocumentParams params) {
+		if (!onDemandImportManager.isActive()) {
+			return false;
+		}
+		// Always handle on a background thread in on-demand mode: avoids blocking the
+		// lsp4j reader thread on workspace write locks held by a concurrent project.open().
+		// Not in DOCUMENT_LIFE_CYCLE_JOBS so waitForLifecycleJobs() doesn't block requests
+		// during import — requests return immediately (possibly empty); once import finishes,
+		// triggerValidation() publishes diagnostics and VS Code refreshes.
+		Job job = Job.create("On-demand open: " + params.getTextDocument().getUri(), monitor -> {
+			handleOpen(params);
+		});
+		job.schedule();
+		return true;
 	}
 }

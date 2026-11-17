@@ -252,11 +252,13 @@ final public class InitHandler extends BaseInitHandler {
 		// This job causes Java LS sometimes to hang at https://github.com/eclipse-jdt/eclipse.jdt.core/blob/master/org.eclipse.jdt.apt.core/src/org/eclipse/jdt/apt/core/internal/generatedfile/GeneratedSourceFolderManager.java#L508
 		Preferences preferences = preferenceManager.getPreferences();
 		if (preferences.getImportMode() == ImportMode.ON_DEMAND) {
-			// Close projects left open by a previous session
-			// so the workspace starts clean (no indexing or building of stale projects).
-			// Done here (before the workspace job) to prevent Eclipse from
-			// indexing stale projects between scheduling and job execution.
-			onDemandImportManager.closeStaleProjects(roots, null);
+			// In on-demand mode we intentionally leave projects open between sessions,
+			// matching Eclipse IDE behavior: projects opened on-demand stay open so
+			// M2E does not see a state change at the next JVM restart and skips its
+			// 300+ module reconciliation scan. closeStaleProjects() used to close all
+			// open projects here, but that transition (OPEN→CLOSED for every project)
+			// was itself triggering M2E's workspace-wide scan and holding the workspace
+			// write lock for 100+ seconds on large workspaces like Quarkus.
 		}
 		Job.getJobManager().wakeUp(ResourcesPlugin.FAMILY_AUTO_BUILD);
 		IWorkspace workspace = ResourcesPlugin.getWorkspace();
@@ -281,8 +283,14 @@ final public class InitHandler extends BaseInitHandler {
 				};
 				try {
 					start = System.currentTimeMillis();
-					JobHelpers.waitForRepositoryRegistryUpdateJob();
-					JavaLanguageServerPlugin.logInfo("RepositoryRegistryUpdateJob finished " + (System.currentTimeMillis() - start) + "ms");
+					if (preferences.getImportMode() != ImportMode.ON_DEMAND) {
+						// In full mode, wait for m2e's repository registry to be ready before
+						// importing Maven projects. In on-demand mode this wait is skipped:
+						// the registry update job runs concurrently and will finish before
+						// the user triggers the first on-demand import.
+						JobHelpers.waitForRepositoryRegistryUpdateJob();
+						JavaLanguageServerPlugin.logInfo("RepositoryRegistryUpdateJob finished " + (System.currentTimeMillis() - start) + "ms");
+					}
 					resetBuildState = ProjectsManager.interruptAutoBuild();
 					if (preferences.getImportMode() == ImportMode.ON_DEMAND) {
 						// On-demand mode: register importers without importing any project.

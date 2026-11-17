@@ -24,12 +24,18 @@ import java.util.Set;
 import java.util.stream.Collectors;
 
 import org.eclipse.core.resources.IProject;
+import org.eclipse.core.resources.IResource;
 import org.eclipse.core.resources.ResourcesPlugin;
 import org.eclipse.core.runtime.CoreException;
 import org.eclipse.core.runtime.IPath;
 import org.eclipse.core.runtime.IProgressMonitor;
+import org.eclipse.core.runtime.IStatus;
 import org.eclipse.core.runtime.OperationCanceledException;
+import org.eclipse.core.runtime.Status;
 import org.eclipse.core.runtime.SubMonitor;
+import org.eclipse.core.runtime.jobs.IJobChangeEvent;
+import org.eclipse.core.runtime.jobs.Job;
+import org.eclipse.core.runtime.jobs.JobChangeAdapter;
 import org.eclipse.jdt.ls.core.internal.managers.ondemand.IModuleIndex;
 import org.eclipse.jdt.ls.core.internal.preferences.Preferences;
 
@@ -208,17 +214,22 @@ public abstract class AbstractProjectImporter implements IProjectImporter {
 	private IModuleIndex getOrCreateIndex() {
 		IModuleIndex index = moduleIndex;
 		if (index == null) {
+			boolean created = false;
 			synchronized (this) {
 				index = moduleIndex;
 				if (index == null) {
 					index = createModuleIndex();
 					moduleIndex = index;
-					if (index != null) {
-						JavaLanguageServerPlugin.logInfo("On-demand index created: "
-								+ getClass().getSimpleName()
-								+ " (" + index.getModuleCount() + " modules indexed)");
-					}
+					created = (index != null);
 				}
+			}
+			// Log outside the synchronized block: logInfo() routes through Eclipse's logging
+			// infrastructure to StreamMessageConsumer, which is a contended lock. Holding
+			// the importer lock while waiting for StreamMessageConsumer delays other threads.
+			if (created) {
+				JavaLanguageServerPlugin.logInfo("On-demand index created: "
+						+ getClass().getSimpleName()
+						+ " (" + index.getModuleCount() + " modules indexed)");
 			}
 		}
 		return index;
@@ -241,7 +252,12 @@ public abstract class AbstractProjectImporter implements IProjectImporter {
 
 	/**
 	 * Tries to find a closed project at the module's location and reopen it.
-	 * Reopening preserves JDT index cache from the previous session.
+	 *
+	 * <p>Uses {@link IResource#BACKGROUND_REFRESH} so that the potentially
+	 * slow filesystem sync (target/ with compiled classes) runs in the background
+	 * rather than blocking the calling thread. The classpath and resource
+	 * tree saved from the previous session are immediately accessible; only
+	 * new or changed files discovered by the refresh are deferred.</p>
 	 *
 	 * @return the reopened project, or {@code null} if no matching closed project exists
 	 */
@@ -254,7 +270,42 @@ public abstract class AbstractProjectImporter implements IProjectImporter {
 			Path projectPath = project.getLocation().toFile().toPath().toAbsolutePath().normalize();
 			if (projectPath.equals(normalizedModuleDir)) {
 				try {
-					project.open(monitor);
+					// BACKGROUND_REFRESH schedules a RefreshJob that scans the
+					// filesystem (including target/) in a background thread. We cancel it
+					// immediately: the workspace metadata already reflects the project's
+					// saved state from the previous session, and the refresh would hold
+					// the workspace write lock for 30-60s on large projects (e.g. Quarkus
+					// target/), blocking all language features (hover, definition, etc.).
+					// Install a one-shot listener that cancels the AutoBuildJob the
+					// moment M2E schedules it after reconciling the project. The listener
+					// is removed after 60 seconds so it does not suppress legitimate
+					// builds that arrive after the initial setup has settled.
+					// JDT-LS uses source files directly; compilation is not needed for
+					// hover, definition, or completion.
+					final String projectName = project.getName();
+					final JobChangeAdapter[] holderRef = new JobChangeAdapter[1];
+					JobChangeAdapter autoBuildCanceller = new JobChangeAdapter() {
+						@Override
+						public void scheduled(IJobChangeEvent event) {
+							if (event.getJob().belongsTo(ResourcesPlugin.FAMILY_AUTO_BUILD)) {
+								event.getJob().cancel();
+								JavaLanguageServerPlugin.logInfo("On-demand reopen: cancelled auto-build for " + projectName);
+							}
+						}
+					};
+					holderRef[0] = autoBuildCanceller;
+					Job.getJobManager().addJobChangeListener(autoBuildCanceller);
+					Job removeListener = new Job("Remove on-demand build canceller") {
+						@Override
+						public IStatus run(IProgressMonitor mon) {
+							Job.getJobManager().removeJobChangeListener(holderRef[0]);
+							return Status.OK_STATUS;
+						}
+					};
+					removeListener.setSystem(true);
+					removeListener.schedule(60_000);
+					project.open(IResource.BACKGROUND_REFRESH, monitor);
+					Job.getJobManager().cancel(ResourcesPlugin.FAMILY_MANUAL_REFRESH);
 					JavaLanguageServerPlugin.logInfo("On-demand reopen: " + project.getName());
 					return project;
 				} catch (CoreException e) {
